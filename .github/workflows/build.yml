@@ -1,0 +1,48 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Use persistent signing key
+        run: |
+          mkdir -p ~/.android
+          cp debug.keystore ~/.android/debug.keystore
+      - name: Build NEW
+        working-directory: new
+        run: gradle assembleRelease --no-daemon
+      - name: Build OLD
+        working-directory: old
+        run: gradle assembleRelease --no-daemon
+      - name: Collect APKs
+        run: |
+          cp new/app/build/outputs/apk/release/app-release.apk PocoCam-new.apk
+          cp old/app/build/outputs/apk/release/app-release.apk PocoCam-old.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PocoCam-apk
+          path: |
+            PocoCam-new.apk
+            PocoCam-old.apk
+      - name: Publish release "latest"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest PocoCam-new.apk PocoCam-old.apk --title "PocoCam (latest)" --notes "Автосборка из коммита ${GITHUB_SHA::7}: new = с галереей, old = прежняя версия"
