@@ -78,6 +78,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -157,6 +158,19 @@ class MainActivity : AppCompatActivity() {
     private var gridState = 0 // 0 нет, 1 сетка, 2 сетка + уровень
     private var videoQualities: List<Quality> = emptyList()
     private var videoQualityIdx = 0
+    private var wantedQuality: Quality? = Quality.FHD
+
+    // ---- Выбор физической камеры (основная / широкоугольная / телефото / макро) ----
+    private class BackCam(val id: String, val eq: Float, val macro: Boolean)
+    private class ZChip(val label: String, val camId: String?, val zoom: Float, val sort: Float)
+
+    private var backCamId: String? = null // null = основная камера по умолчанию
+    private var backCams: List<BackCam> = emptyList()
+    private var mainBackId: String? = null
+    private var mainMinZoom = 1f
+    private var mainMaxZoom = 1f
+    private var pendingZoom: Float? = null
+    private var modesFinal = false
 
     // ---- Pro state ----
     private var selectedParam = Param.ISO
@@ -221,8 +235,11 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         prefs = getSharedPreferences("cam", MODE_PRIVATE)
+        loadState()
         bindViews()
+        applyGridState()
         setupUi()
+        if (mode == Mode.PRO) setProExpanded(true)
         setupGestures()
         sensorManager = getSystemService(SENSOR_SERVICE) as SensorManager
 
@@ -262,8 +279,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+        saveState()
         orientationListener?.disable()
         sensorManager?.unregisterListener(levelListener)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        saveState()
     }
 
     override fun onDestroy() {
@@ -279,6 +302,72 @@ class MainActivity : AppCompatActivity() {
             return true
         }
         return super.onKeyDown(keyCode, event)
+    }
+
+    // =====================================================================
+    //  Запоминание настроек
+    // =====================================================================
+
+    private fun qualityName(q: Quality?): String? = when (q) {
+        Quality.UHD -> "UHD"
+        Quality.FHD -> "FHD"
+        Quality.HD -> "HD"
+        Quality.SD -> "SD"
+        else -> null
+    }
+
+    private fun qualityFromName(n: String?): Quality? = when (n) {
+        "UHD" -> Quality.UHD
+        "FHD" -> Quality.FHD
+        "HD" -> Quality.HD
+        "SD" -> Quality.SD
+        else -> null
+    }
+
+    private fun saveState() {
+        prefs.edit()
+            .putString("s_mode", mode.name)
+            .putBoolean("s_proVideo", proVideo)
+            .putBoolean("s_r169", ratio169)
+            .putInt("s_flash", if (flash == 3) 0 else flash)
+            .putInt("s_timer", timerSec)
+            .putInt("s_grid", gridState)
+            .putInt("s_lens", lensFacing)
+            .putString("s_cam", backCamId)
+            .putString("s_vq", qualityName(wantedQuality))
+            .putBoolean("s_isoAuto", isoAuto)
+            .putInt("s_iso", isoVal)
+            .putBoolean("s_shAuto", shutterAuto)
+            .putLong("s_exp", expVal)
+            .putInt("s_wb", wbIdx)
+            .putBoolean("s_afAuto", focusAuto)
+            .putInt("s_focus", focusPos)
+            .putInt("s_ev", evIdx)
+            .putString("s_param", selectedParam.name)
+            .apply()
+    }
+
+    private fun loadState() {
+        mode = try { Mode.valueOf(prefs.getString("s_mode", null) ?: "PHOTO") } catch (_: Exception) { Mode.PHOTO }
+        proVideo = prefs.getBoolean("s_proVideo", false)
+        ratio169 = prefs.getBoolean("s_r169", false)
+        flash = prefs.getInt("s_flash", 0).coerceIn(0, 2)
+        timerSec = prefs.getInt("s_timer", 0)
+        gridState = prefs.getInt("s_grid", 0).coerceIn(0, 2)
+        lensFacing = if (prefs.getInt("s_lens", CameraSelector.LENS_FACING_BACK) == CameraSelector.LENS_FACING_FRONT)
+            CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK
+        backCamId = prefs.getString("s_cam", null)
+        wantedQuality = qualityFromName(prefs.getString("s_vq", null)) ?: Quality.FHD
+        isoAuto = prefs.getBoolean("s_isoAuto", true)
+        isoVal = prefs.getInt("s_iso", 100)
+        shutterAuto = prefs.getBoolean("s_shAuto", true)
+        expVal = prefs.getLong("s_exp", 10_000_000L)
+        wbIdx = prefs.getInt("s_wb", 0).coerceIn(0, wbList.size - 1)
+        focusAuto = prefs.getBoolean("s_afAuto", true)
+        focusPos = prefs.getInt("s_focus", 0).coerceIn(0, 100)
+        evIdx = prefs.getInt("s_ev", 0)
+        selectedParam = try { Param.valueOf(prefs.getString("s_param", null) ?: "ISO") } catch (_: Exception) { Param.ISO }
+        if (isVideo() && (flash == 1 || flash == 2)) flash = 0
     }
 
     private fun isVideo() = mode == Mode.VIDEO || (mode == Mode.PRO && proVideo)
@@ -336,6 +425,7 @@ class MainActivity : AppCompatActivity() {
             if (isVideo()) {
                 if (videoQualities.size > 1) {
                     videoQualityIdx = (videoQualityIdx + 1) % videoQualities.size
+                    wantedQuality = videoQualities[videoQualityIdx]
                     bindUseCases()
                 }
             } else {
@@ -424,7 +514,7 @@ class MainActivity : AppCompatActivity() {
     private fun rebuildModes() {
         val provider = cameraProvider
         val ext = extensions
-        val sel = CameraSelector.Builder().requireLensFacing(lensFacing).build()
+        val sel = baseSelector()
         val list = mutableListOf(Mode.VIDEO, Mode.PHOTO)
         if (provider != null && ext != null) {
             try {
@@ -435,7 +525,7 @@ class MainActivity : AppCompatActivity() {
         }
         list.add(Mode.PRO)
         availableModes = list
-        if (mode !in availableModes) mode = Mode.PHOTO
+        if (mode !in availableModes && modesFinal) mode = Mode.PHOTO
 
         modeRow.removeAllViews()
         val dp = resources.displayMetrics.density
@@ -774,6 +864,9 @@ class MainActivity : AppCompatActivity() {
             val ef = ExtensionsManager.getInstanceAsync(this, provider)
             ef.addListener({
                 extensions = try { ef.get() } catch (_: Exception) { null }
+                scanBackCameras()
+                if (backCamId != null && backCams.none { it.id == backCamId }) backCamId = null
+                modesFinal = true
                 rebuildModes()
                 bindUseCases()
             }, ContextCompat.getMainExecutor(this))
@@ -788,7 +881,7 @@ class MainActivity : AppCompatActivity() {
         videoCapture = null
         zoomLive?.removeObserver(zoomObserver)
 
-        val baseSel = CameraSelector.Builder().requireLensFacing(lensFacing).build()
+        val baseSel = baseSelector()
         val extMode = when (mode) {
             Mode.PORTRAIT -> ExtensionMode.BOKEH
             Mode.NIGHT -> ExtensionMode.NIGHT
@@ -805,10 +898,9 @@ class MainActivity : AppCompatActivity() {
                 val supported = QualitySelector.getSupportedQualities(info)
                 val order = listOf(Quality.UHD, Quality.FHD, Quality.HD, Quality.SD)
                 videoQualities = order.filter { it in supported }
-                if (videoQualityIdx >= videoQualities.size) {
-                    // по умолчанию FHD, если есть
-                    videoQualityIdx = videoQualities.indexOf(Quality.FHD).coerceAtLeast(0)
-                }
+                // выбранное качество, а если его нет у этой камеры — FHD
+                videoQualityIdx = videoQualities.indexOf(wantedQuality).takeIf { it >= 0 }
+                    ?: videoQualities.indexOf(Quality.FHD).coerceAtLeast(0)
             }
         } catch (_: Exception) {
         }
@@ -891,13 +983,26 @@ class MainActivity : AppCompatActivity() {
             readCharacteristics(cam)
             buildZoomChips(cam)
             applyFlash()
+            pendingZoom?.let { pz ->
+                val zs = cam.cameraInfo.zoomState.value
+                cam.cameraControl.setZoomRatio(pz.coerceIn(zs?.minZoomRatio ?: pz, zs?.maxZoomRatio ?: pz))
+                pendingZoom = null
+            }
             if (mode == Mode.PRO) {
                 applyPro()
                 if (selectedParam == Param.FOCUS && minFocusDist <= 0f) selectedParam = Param.ISO
                 selectParam(selectedParam)
                 updateChips()
+                // повторно применяем ручные настройки, когда камера уже открылась
+                mainHandler.postDelayed({ if (mode == Mode.PRO) applyPro() }, 500)
             }
         } catch (e: Exception) {
+            if (backCamId != null) {
+                backCamId = null
+                rebuildModes()
+                bindUseCases()
+                return
+            }
             Toast.makeText(this, "Не удалось запустить камеру: ${e.message}", Toast.LENGTH_LONG).show()
         }
         updateModeUi()
@@ -916,6 +1021,8 @@ class MainActivity : AppCompatActivity() {
             expRange = null
             minFocusDist = 0f
         }
+        isoVal = isoVal.toDouble().coerceIn(isoLo(), isoHi()).roundToInt()
+        expVal = expVal.toDouble().coerceIn(expLo(), expHi()).toLong()
         val es = cam.cameraInfo.exposureState
         evRange = es.exposureCompensationRange
         evStep = es.exposureCompensationStep.toFloat()
@@ -924,27 +1031,101 @@ class MainActivity : AppCompatActivity() {
 
     // ---- Зум ----
 
+    private fun baseSelector(): CameraSelector {
+        val b = CameraSelector.Builder().requireLensFacing(lensFacing)
+        val id = backCamId
+        if (lensFacing == CameraSelector.LENS_FACING_BACK && id != null) {
+            b.addCameraFilter { infos -> infos.filter { Camera2CameraInfo.from(it).cameraId == id } }
+        }
+        return b.build()
+    }
+
+    /** Находит все задние камеры и считает их эквивалентное фокусное расстояние. */
+    private fun scanBackCameras() {
+        val provider = cameraProvider ?: return
+        try {
+            val infos = provider.availableCameraInfos
+            val main = CameraSelector.DEFAULT_BACK_CAMERA.filter(infos).firstOrNull()
+            mainBackId = main?.let { Camera2CameraInfo.from(it).cameraId }
+            main?.zoomState?.value?.let {
+                mainMinZoom = it.minZoomRatio
+                mainMaxZoom = it.maxZoomRatio
+            }
+            val list = mutableListOf<BackCam>()
+            val backSel = CameraSelector.Builder().requireLensFacing(CameraSelector.LENS_FACING_BACK).build()
+            for (info in backSel.filter(infos)) {
+                val c2 = Camera2CameraInfo.from(info)
+                val focal = c2.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                    ?.firstOrNull() ?: continue
+                val size = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: continue
+                val diag = hypot(size.width, size.height)
+                if (diag <= 0f) continue
+                val minFd = c2.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+                val px = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+                val mp = if (px != null) px.width * px.height / 1e6f else 99f
+                list.add(BackCam(c2.cameraId, focal * 43.27f / diag, minFd >= 15f && mp <= 3.5f))
+            }
+            backCams = list
+        } catch (_: Exception) {
+            backCams = emptyList()
+        }
+    }
+
+    private fun fmtRatio(r: Float): String {
+        if (r < 1f) return "." + (r * 10).roundToInt()
+        val n = r.roundToInt()
+        return if (abs(r - n) < 0.15f) "${n}x" else String.format(Locale.US, "%.1fx", r)
+    }
+
+    private fun currentCamKey(): String? =
+        if (lensFacing == CameraSelector.LENS_FACING_BACK) backCamId else null
+
     private fun buildZoomChips(cam: Camera) {
         zoomRow.removeAllViews()
         val z = cam.cameraInfo.zoomState.value ?: return
         val dp = resources.displayMetrics.density
-        val levels = listOf(0.6f, 1f, 2f, 5f, 10f).filter {
-            it >= z.minZoomRatio - 0.01f && it <= z.maxZoomRatio + 0.01f
+        val onBack = lensFacing == CameraSelector.LENS_FACING_BACK
+        val mainEq = backCams.firstOrNull { it.id == mainBackId }?.eq
+
+        // дополнительные физические камеры (которых нет в зуме основной)
+        val extras = mutableListOf<Pair<BackCam, Float>>()
+        if (onBack && mainEq != null) {
+            for (c in backCams) {
+                if (c.id == mainBackId) continue
+                val r = c.eq / mainEq
+                val covered = r < 0.95f && mainMinZoom < 0.95f
+                if (!c.macro && (covered || (r in 0.95f..1.4f))) continue
+                extras.add(c to r)
+            }
         }
-        levels.forEach { lv ->
+
+        val chips = mutableListOf<ZChip>()
+        val minZ = if (onBack) mainMinZoom else z.minZoomRatio
+        val maxZ = if (onBack) mainMaxZoom else z.maxZoomRatio
+        listOf(0.6f, 1f, 2f, 5f, 10f).filter { lv ->
+            lv >= minZ - 0.01f && lv <= maxZ + 0.01f &&
+                extras.none { (c, r) -> !c.macro && r >= 1.4f && abs(lv / r - 1f) < 0.15f }
+        }.forEach { lv ->
+            chips.add(ZChip(if (lv < 1f) ".6" else "${lv.toInt()}x", null, lv, lv))
+        }
+        extras.forEach { (c, r) ->
+            chips.add(
+                if (c.macro) ZChip("М", c.id, 1f, -1f)
+                else ZChip(fmtRatio(r), c.id, 1f, r)
+            )
+        }
+        chips.sortBy { it.sort }
+
+        chips.forEach { chip ->
             val tv = TextView(this).apply {
-                text = if (lv < 1f) ".6" else "${lv.toInt()}x"
+                text = chip.label
                 textSize = 13f
                 setTypeface(typeface, android.graphics.Typeface.BOLD)
                 setTextColor(Color.WHITE)
                 gravity = android.view.Gravity.CENTER
                 setBackgroundResource(R.drawable.bg_chip)
-                tag = lv
-                setOnClickListener {
-                    camera?.cameraControl?.setZoomRatio(
-                        lv.coerceIn(z.minZoomRatio, z.maxZoomRatio)
-                    )
-                }
+                tag = chip
+                setOnClickListener { onZoomChip(chip) }
             }
             val size = (38 * dp).toInt()
             val lp = LinearLayout.LayoutParams(size, size)
@@ -955,13 +1136,30 @@ class MainActivity : AppCompatActivity() {
         onZoomChanged(z.zoomRatio)
     }
 
+    private fun onZoomChip(chip: ZChip) {
+        if (lensFacing == CameraSelector.LENS_FACING_FRONT || chip.camId == currentCamKey()) {
+            val zs = camera?.cameraInfo?.zoomState?.value ?: return
+            camera?.cameraControl?.setZoomRatio(chip.zoom.coerceIn(zs.minZoomRatio, zs.maxZoomRatio))
+        } else {
+            if (recording != null) return
+            backCamId = chip.camId
+            pendingZoom = chip.zoom
+            rebuildModes()
+            bindUseCases()
+        }
+    }
+
     private fun onZoomChanged(ratio: Float) {
+        val key = currentCamKey()
+        var near = false
         for (i in 0 until zoomRow.childCount) {
             val tv = zoomRow.getChildAt(i) as TextView
-            val lv = tv.tag as Float
-            tv.setTextColor(if (abs(lv - ratio) < 0.05f) accent else Color.WHITE)
+            val chip = tv.tag as ZChip
+            val active = chip.camId == key &&
+                (chip.camId != null || abs(chip.zoom - ratio) < 0.05f)
+            tv.setTextColor(if (active) accent else Color.WHITE)
+            if (active) near = true
         }
-        val near = listOf(0.6f, 1f, 2f, 5f, 10f).any { abs(it - ratio) < 0.05f }
         if (near) {
             zoomLabel.visibility = View.GONE
         } else {
